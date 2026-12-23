@@ -144,6 +144,49 @@ class ComputeCostTests(unittest.TestCase):
         self.assertEqual(parts["_effective_from"], "2000-01-01")
 
 
+class LongContextTests(unittest.TestCase):
+    """Some models charge more for a request whose prompt passes a threshold."""
+
+    TIER = {"above_prompt_tokens": 100_000, "input": 50.0, "output": 500.0,
+            "cache_write_5m": 62.5, "cache_write_1h": 100.0, "cache_read": 5.0}
+
+    def cost(self, entry, speed=None, **tokens):
+        p = load_prices(write_prices({"m1": [entry]}))
+        return compute_cost(row(**tokens), p.resolve("m1", "2026-06-01", speed), p)
+
+    def test_exactly_at_the_threshold_pays_base_rates(self):
+        entry = {**SIMPLE["m1"][0], "long_context": self.TIER}
+        cost, parts = self.cost(entry, input_tokens=100_000)
+        self.assertAlmostEqual(cost, 1.0)
+        self.assertNotIn("_long_context", parts)
+
+    def test_over_the_threshold_reprices_the_whole_request(self):
+        entry = {**SIMPLE["m1"][0], "long_context": self.TIER}
+        cost, parts = self.cost(entry, input_tokens=100_001, output_tokens=1_000)
+        self.assertAlmostEqual(cost, 100_001 / 1e6 * 50.0 + 0.5)
+        self.assertTrue(parts["_long_context"])
+
+    def test_cached_tokens_count_toward_the_prompt_but_output_does_not(self):
+        entry = {**SIMPLE["m1"][0], "long_context": self.TIER}
+        _, parts = self.cost(entry, input_tokens=1, cache_read_tokens=40_000,
+                             cache_write_5m_tokens=30_000, cache_write_1h_tokens=30_000)
+        self.assertTrue(parts["_long_context"])
+        _, parts = self.cost(entry, input_tokens=1, output_tokens=200_000)
+        self.assertNotIn("_long_context", parts)
+
+    def test_fast_calls_do_not_inherit_the_standard_tier(self):
+        fast = {"input": 20.0, "output": 200.0, "cache_write_5m": 25.0,
+                "cache_write_1h": 40.0, "cache_read": 2.0}
+        entry = {**SIMPLE["m1"][0], "long_context": self.TIER, "fast": fast}
+        cost, _ = self.cost(entry, "fast", input_tokens=1_000_000)
+        self.assertAlmostEqual(cost, 20.0)
+
+    def test_incomplete_tier_is_rejected(self):
+        tier = {k: v for k, v in self.TIER.items() if k != "above_prompt_tokens"}
+        with self.assertRaises(PriceError):
+            load_prices(write_prices({"m1": [{**SIMPLE["m1"][0], "long_context": tier}]}))
+
+
 class PricesFileTests(unittest.TestCase):
     def test_rev_is_required(self):
         """Revisions are declared, so the declaration cannot be optional."""
@@ -270,7 +313,7 @@ class ShippedPriceTests(unittest.TestCase):
             (opus55.input, opus55.output, opus55.cache_write_5m,
              opus55.cache_write_1h, opus55.cache_read),
             (4.0, 20.0, 5.0, 8.0, 0.20))
-        sonnet55 = p.resolve("claude-sonnet-5-5", "2026-10-07")
+        sonnet55 = p.resolve("claude-sonnet-5-5", "2026-10-06")
         self.assertEqual(
             (sonnet55.input, sonnet55.output, sonnet55.cache_write_5m,
              sonnet55.cache_write_1h, sonnet55.cache_read),
@@ -285,17 +328,48 @@ class ShippedPriceTests(unittest.TestCase):
             (opus56.input, opus56.output, opus56.cache_write_5m,
              opus56.cache_write_1h, opus56.cache_read),
             (4.0, 20.0, 5.0, 8.0, 0.20))
+        sonnet56 = p.resolve("claude-sonnet-5-6", "2026-12-23")
+        self.assertEqual(
+            (sonnet56.input, sonnet56.output, sonnet56.cache_write_5m,
+             sonnet56.cache_write_1h, sonnet56.cache_read),
+            (2.0, 10.0, 2.5, 4.0, 0.10))
+        fable52 = p.resolve("claude-fable-5-2", "2026-12-23")
+        self.assertEqual(
+            (fable52.input, fable52.output, fable52.cache_write_5m,
+             fable52.cache_write_1h, fable52.cache_read),
+            (8.0, 40.0, 10.0, 16.0, 0.20))
+        haiku55 = p.resolve("claude-haiku-5-5", "2026-12-23")
+        self.assertEqual(
+            (haiku55.input, haiku55.output, haiku55.cache_write_5m,
+             haiku55.cache_write_1h, haiku55.cache_read),
+            (0.10, 0.50, 0.125, 0.20, 0.01))
+        long = haiku55.long_context
+        self.assertEqual(haiku55.long_context_above, 100_000)
+        self.assertEqual(
+            (long.input, long.output, long.cache_write_5m,
+             long.cache_write_1h, long.cache_read),
+            (0.50, 2.50, 0.625, 1.0, 0.05))
+
+    def test_sonnet_5_5_cache_read_cut_applies_from_its_date(self):
+        """$0.20 until 2026-10-07, $0.10 from then on; nothing else moved."""
+        p = load_prices(PROJECT_ROOT)
+        before = p.resolve("claude-sonnet-5-5", "2026-10-06")
+        after = p.resolve("claude-sonnet-5-5", "2026-10-07")
+        self.assertEqual((before.cache_read, after.cache_read), (0.20, 0.10))
+        for key in ("input", "output", "cache_write_5m", "cache_write_1h"):
+            self.assertEqual(getattr(before, key), getattr(after, key), msg=key)
 
     def test_cache_read_exceptions_are_each_stated_explicitly(self):
-        """Three models discount cache reads below the usual 0.1x of base input.
+        """Some models discount cache reads below the usual 0.1x of base input.
 
         Listed one by one rather than folded into the rule below, so adding a
         model cannot quietly inherit an exception it was never granted. Cache
-        WRITES take the standard multipliers on all three.
+        WRITES take the standard multipliers on all of them.
         """
         p = load_prices(PROJECT_ROOT)
         for model, mult in (("claude-opus-5-6", 0.05), ("claude-opus-5-5", 0.05),
-                            ("claude-fable-5-1", 0.025)):
+                            ("claude-sonnet-5-6", 0.05), ("claude-sonnet-5-5", 0.05),
+                            ("claude-fable-5-2", 0.025), ("claude-fable-5-1", 0.025)):
             r = p.resolve(model, "2026-12-23")
             self.assertAlmostEqual(r.cache_read, r.input * mult, msg=model)
             self.assertAlmostEqual(r.cache_write_5m, r.input * 1.25, msg=model)
@@ -311,14 +385,22 @@ class ShippedPriceTests(unittest.TestCase):
             self.assertAlmostEqual(f.cache_write_1h, 16.0, msg=model)
             self.assertAlmostEqual(f.cache_read, f.input * 0.05, msg=model)
 
+    def test_fable_5_2_fast_mode_rates(self):
+        p = load_prices(PROJECT_ROOT)
+        f = p.resolve("claude-fable-5-2", "2026-12-23", "fast")
+        self.assertEqual(
+            (f.input, f.output, f.cache_write_5m, f.cache_write_1h, f.cache_read),
+            (16.0, 80.0, 20.0, 32.0, 0.40))
+
     def test_shipped_cache_multipliers_hold(self):
         """1.25x / 2.0x / 0.1x of base input, per the published table.
 
-        Opus 5.6, Opus 5.5 and Fable 5.1 are excluded; their cache reads are covered above.
+        The models with cheaper cache reads are covered above. Sonnet 5.5 is here
+        because this checks a date before its cut.
         """
         p = load_prices(PROJECT_ROOT)
         for model in ("claude-opus-5", "claude-fable-5", "claude-haiku-4-5",
-                      "claude-sonnet-5", "claude-sonnet-5-5"):
+                      "claude-sonnet-5", "claude-sonnet-5-5", "claude-haiku-5-5"):
             r = p.resolve(model, "2026-08-01")
             self.assertAlmostEqual(r.cache_write_5m, r.input * 1.25, msg=model)
             self.assertAlmostEqual(r.cache_write_1h, r.input * 2.0, msg=model)

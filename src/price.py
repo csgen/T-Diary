@@ -23,6 +23,7 @@ from dataclasses import dataclass
 
 PRICES_NAME = "prices.json"
 PER_MILLION = 1_000_000
+RATE_KEYS = ("input", "output", "cache_write_5m", "cache_write_1h", "cache_read")
 
 # Model ids in the JSONL are pinned snapshots and sometimes carry a date suffix
 # (claude-haiku-4-5-20251001), while the price table is keyed by the base id.
@@ -76,6 +77,9 @@ class RateCard:
     cache_write_1h: float
     cache_read: float
     speed: str = "standard"
+    # Rates for the whole request once its prompt exceeds long_context_above.
+    long_context: RateCard | None = None
+    long_context_above: int = 0
 
 
 @dataclass(slots=True)
@@ -136,19 +140,26 @@ class Prices:
         # on top of it, so the whole card is swapped rather than scaled.
         if speed and speed != "standard" and isinstance(entry.get(speed), dict):
             card = {**entry, **entry[speed]}
+            # Only a tier declared inside the fast card applies to fast calls;
+            # inheriting the standard one would price them below fast rates.
+            long_context = entry[speed].get("long_context")
         else:
             card = entry
+            long_context = entry.get("long_context")
 
-        return RateCard(
-            model=self.normalize(model),
-            effective_from=entry.get("effective_from", ""),
-            input=float(card["input"]),
-            output=float(card["output"]),
-            cache_write_5m=float(card["cache_write_5m"]),
-            cache_write_1h=float(card["cache_write_1h"]),
-            cache_read=float(card["cache_read"]),
-            speed=speed or "standard",
-        )
+        def rate_card(rates: dict, **extra) -> RateCard:
+            return RateCard(
+                model=self.normalize(model),
+                effective_from=entry.get("effective_from", ""),
+                speed=speed or "standard",
+                **{key: float(rates[key]) for key in RATE_KEYS},
+                **extra,
+            )
+
+        if not long_context:
+            return rate_card(card)
+        return rate_card(card, long_context=rate_card(long_context),
+                         long_context_above=int(long_context["above_prompt_tokens"]))
 
 
 def find_prices(root_dir: str) -> str:
@@ -181,9 +192,17 @@ def load_prices(root_dir: str) -> Prices:
         if not isinstance(entries, list) or not entries:
             raise PriceError(f"{path}: model {name!r} has no rate entries")
         for e in entries:
-            for key in ("input", "output", "cache_write_5m", "cache_write_1h", "cache_read"):
+            for key in RATE_KEYS:
                 if key not in e:
                     raise PriceError(f"{path}: model {name!r} entry is missing {key!r}")
+            for card in (e, e.get("fast") or {}):
+                tier = card.get("long_context")
+                if tier is None:
+                    continue
+                for key in ("above_prompt_tokens", *RATE_KEYS):
+                    if key not in tier:
+                        raise PriceError(
+                            f"{path}: model {name!r} long_context is missing {key!r}")
 
     tools = data.get("server_tools") or {}
     return Prices(
@@ -211,6 +230,15 @@ def compute_cost(row, rates: RateCard, prices: Prices) -> tuple[float, dict]:
             return int(row[name] or 0)
         return int(getattr(row, name, 0) or 0)
 
+    # The tier is chosen per request by its full prompt, cached tokens included,
+    # and reprices every token in it, not just those past the threshold.
+    prompt_tokens = sum(get(name) for name in (
+        "input_tokens", "cache_read_tokens",
+        "cache_write_5m_tokens", "cache_write_1h_tokens"))
+    long_context = rates.long_context is not None and prompt_tokens > rates.long_context_above
+    if long_context:
+        rates = rates.long_context
+
     parts = {
         "input": get("input_tokens") / PER_MILLION * rates.input,
         "output": get("output_tokens") / PER_MILLION * rates.output,
@@ -224,4 +252,6 @@ def compute_cost(row, rates: RateCard, prices: Prices) -> tuple[float, dict]:
     parts["_model"] = rates.model
     parts["_speed"] = rates.speed
     parts["_effective_from"] = rates.effective_from
+    if long_context:
+        parts["_long_context"] = True
     return total, parts
