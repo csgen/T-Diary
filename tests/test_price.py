@@ -240,7 +240,7 @@ class SeriesOrderTests(unittest.TestCase):
     def test_shipped_file_puts_the_newest_model_first(self):
         """The convention is only self-enforcing if the file follows it."""
         p = load_prices(PROJECT_ROOT)
-        self.assertEqual(next(iter(p.models)), "claude-sonnet-5-5")
+        self.assertEqual(next(iter(p.models)), "claude-opus-5-6")
 
 
 class ShippedPriceTests(unittest.TestCase):
@@ -280,34 +280,41 @@ class ShippedPriceTests(unittest.TestCase):
             (fable51.input, fable51.output, fable51.cache_write_5m,
              fable51.cache_write_1h, fable51.cache_read),
             (10.0, 50.0, 12.5, 20.0, 0.25))
+        opus56 = p.resolve("claude-opus-5-6", "2026-12-23")
+        self.assertEqual(
+            (opus56.input, opus56.output, opus56.cache_write_5m,
+             opus56.cache_write_1h, opus56.cache_read),
+            (4.0, 20.0, 5.0, 8.0, 0.20))
 
     def test_cache_read_exceptions_are_each_stated_explicitly(self):
-        """Two models discount cache reads below the usual 0.1x of base input.
+        """Three models discount cache reads below the usual 0.1x of base input.
 
         Listed one by one rather than folded into the rule below, so adding a
         model cannot quietly inherit an exception it was never granted. Cache
-        WRITES take the standard multipliers on both.
+        WRITES take the standard multipliers on all three.
         """
         p = load_prices(PROJECT_ROOT)
-        for model, mult in (("claude-opus-5-5", 0.05), ("claude-fable-5-1", 0.025)):
-            r = p.resolve(model, "2026-10-07")
+        for model, mult in (("claude-opus-5-6", 0.05), ("claude-opus-5-5", 0.05),
+                            ("claude-fable-5-1", 0.025)):
+            r = p.resolve(model, "2026-12-23")
             self.assertAlmostEqual(r.cache_read, r.input * mult, msg=model)
             self.assertAlmostEqual(r.cache_write_5m, r.input * 1.25, msg=model)
             self.assertAlmostEqual(r.cache_write_1h, r.input * 2.0, msg=model)
 
-    def test_opus_5_5_fast_mode_rates(self):
+    def test_opus_5_5_and_5_6_fast_mode_rates(self):
         """Fast mode is a whole rate card; cache multipliers apply on top of it."""
         p = load_prices(PROJECT_ROOT)
-        f = p.resolve("claude-opus-5-5", "2026-09-24", "fast")
-        self.assertEqual((f.input, f.output), (8.0, 40.0))
-        self.assertAlmostEqual(f.cache_write_5m, 10.0)
-        self.assertAlmostEqual(f.cache_write_1h, 16.0)
-        self.assertAlmostEqual(f.cache_read, f.input * 0.05)
+        for model in ("claude-opus-5-5", "claude-opus-5-6"):
+            f = p.resolve(model, "2026-12-23", "fast")
+            self.assertEqual((f.input, f.output), (8.0, 40.0), msg=model)
+            self.assertAlmostEqual(f.cache_write_5m, 10.0, msg=model)
+            self.assertAlmostEqual(f.cache_write_1h, 16.0, msg=model)
+            self.assertAlmostEqual(f.cache_read, f.input * 0.05, msg=model)
 
     def test_shipped_cache_multipliers_hold(self):
         """1.25x / 2.0x / 0.1x of base input, per the published table.
 
-        Opus 5.5 and Fable 5.1 are excluded; their cache reads are covered above.
+        Opus 5.6, Opus 5.5 and Fable 5.1 are excluded; their cache reads are covered above.
         """
         p = load_prices(PROJECT_ROOT)
         for model in ("claude-opus-5", "claude-fable-5", "claude-haiku-4-5",
